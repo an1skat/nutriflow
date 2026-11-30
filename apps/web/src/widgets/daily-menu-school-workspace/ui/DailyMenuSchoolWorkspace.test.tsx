@@ -259,6 +259,82 @@ describe('daily menu draft and day closure', () => {
     expect(mocks.update).toHaveBeenCalledTimes(1);
   });
 
+  it('blocks saving an ambiguous replacement until the operator enters the output', async () => {
+    mocks.fetchVersion.mockResolvedValue({
+      id: 'new-version',
+      dish_card_id: 'new-card',
+      status: 'confirmed',
+      portion_variants: [
+        ['c-120', '100', '120'],
+        ['c-140', '120', '140'],
+        ['c-170', '150', '170'],
+        ['c-240', '220', '240'],
+        ['c-270', '250', '270'],
+      ].map(([id, portion, output]) => ({
+        id,
+        age_group: null,
+        portion_grams: portion,
+        output_grams: output,
+        nutrition: { kcal: '1', proteins: '1', fats: '1', carbs: '1' },
+        normative_contributions: [],
+      })),
+      ingredient_amounts: [],
+      allergen_ids: [],
+    });
+    mocks.update.mockImplementation(async () => currentMenu);
+    currentMenu = {
+      ...originalMenu,
+      days: [
+        {
+          ...originalMenu.days[0],
+          items: originalMenu.days[0].items.map((item) =>
+            item.id === 'soup'
+              ? {
+                  ...item,
+                  portions: [{ ...item.portions[0], yield_amount: '150' }],
+                }
+              : item
+          ),
+        },
+      ],
+    };
+
+    renderWorkspace();
+    fireEvent.click(await screen.findByRole('button', { name: 'Суп' }));
+    fireEvent.click(await screen.findByRole('option', { name: /Новий суп/ }));
+    const yieldInput = await screen.findByLabelText('Вихід для 6-11 років');
+    expect(yieldInput).toHaveValue('');
+    expect(yieldInput).toHaveAttribute('aria-invalid', 'true');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Зберегти зміни' }));
+    await waitFor(() =>
+      expect(toast.error).toHaveBeenCalledWith(
+        'Вкажіть коректний вихід порції для всіх вікових груп перед збереженням.'
+      )
+    );
+    expect(mocks.update).not.toHaveBeenCalled();
+
+    fireEvent.change(yieldInput, { target: { value: '250/20' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Зберегти зміни' }));
+    await waitFor(() => expect(mocks.update).toHaveBeenCalledTimes(1));
+
+    const replaced = mocks.update.mock.calls[0][0].days[0].items[0];
+    expect(replaced).toMatchObject({
+      id: 'soup',
+      dish_card_id: 'new-card',
+      dish_card_version_id: 'new-version',
+      name: 'Новий суп',
+    });
+    // The typed composite output sums to an existing output, so that variant is linked while the
+    // operator's notation is kept.
+    expect(replaced.portions[0]).toMatchObject({
+      yield_amount: '250/20',
+      dish_card_portion_variant_id: 'c-270',
+      calculated_from: null,
+    });
+    expect(replaced.portions[0].dish_card_portion_variant_id).not.toBe('c-170');
+  });
+
   it('does not remove the last dish from an open day', async () => {
     currentMenu = {
       ...originalMenu,

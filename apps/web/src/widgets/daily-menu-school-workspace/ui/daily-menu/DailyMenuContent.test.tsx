@@ -1,21 +1,40 @@
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { fireEvent, render, screen } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-import type { DishCard, DishCardVersion, Ingredient } from '@/entities/recipe/model/Recipe';
+import type {
+  DishCard,
+  DishCardVersion,
+  Ingredient,
+  PortionVariant,
+} from '@/entities/recipe/model/Recipe';
 import type { SchoolGroup } from '@/entities/school-group/model/SchoolGroup';
-import type { DailyMenu, DailyMenuItem } from '@/entities/weekly-menu/model/WeeklyMenu';
+import type {
+  DailyMenu,
+  DailyMenuItem,
+  MenuPortion,
+} from '@/entities/weekly-menu/model/WeeklyMenu';
 
 import {
   DayMenuPanel,
+  applyPortionVariant,
+  applyPortionYield,
   buildDailyMenuUpdatePayload,
   buildDishCardReplacement,
   buildProductMenuItem,
+  canEditDailyMenuItemYield,
   createNewDailyMenuItem,
   isSchoolAddedDailyMenuItem,
   resequenceDayItemPositions,
 } from './DailyMenuContent';
 
+const versionsById = vi.hoisted(() => new Map<string, unknown>());
+
 vi.mock('@/entities/recipe/api/RecipeQueries', () => ({
+  dishCardVersionQueryOptions: (id: string) => ({
+    queryKey: ['version', id],
+    queryFn: async () => versionsById.get(id) ?? null,
+  }),
   useDishCards: () => ({
     data: {
       items: [
@@ -151,10 +170,15 @@ function renderPanel(overrides: Partial<Parameters<typeof DayMenuPanel>[0]> = {}
     onAddItem: vi.fn(async () => undefined),
     onRemoveItem: vi.fn(),
     onPortionYieldChange: vi.fn(),
+    onPortionVariantSelect: vi.fn(),
     onChildrenCountChange: vi.fn(),
     ...overrides,
   };
-  render(<DayMenuPanel {...props} />);
+  render(
+    <QueryClientProvider client={new QueryClient()}>
+      <DayMenuPanel {...props} />
+    </QueryClientProvider>
+  );
   return props;
 }
 
@@ -323,4 +347,358 @@ it('includes the not served flag and zero servings when saving a day', () => {
   expect(payload.days?.[0].items[0].servings?.[0].children_count).toBe(0);
   marked.not_served = false;
   expect(buildDailyMenuUpdatePayload([marked]).days?.[0].not_served).toBe(false);
+});
+
+describe('dish card replacement never inherits the previous dish portion', () => {
+  function variant(
+    id: string,
+    portionGrams: string,
+    outputGrams: string,
+    ageGroup: PortionVariant['age_group'] = null
+  ): PortionVariant {
+    return {
+      id,
+      age_group: ageGroup,
+      portion_grams: portionGrams,
+      output_grams: outputGrams,
+      nutrition: { kcal: `${outputGrams}0`, proteins: '1', fats: '1', carbs: '1' },
+      normative_contributions: [],
+    };
+  }
+
+  function cardVersion(cardId: string, versionId: string, variants: PortionVariant[]) {
+    const card: DishCard = { ...dishCard, id: cardId, current_version_id: versionId };
+    const version: DishCardVersion = {
+      ...dishVersion,
+      id: versionId,
+      dish_card_id: cardId,
+      portion_variants: variants,
+    };
+    return { card, version };
+  }
+
+  function oldDish(yieldAmount: string, overrides: Partial<DailyMenuItem> = {}): DailyMenuItem {
+    return {
+      ...menuItem('old-dish'),
+      dish_card_id: 'old-card',
+      dish_card_version_id: 'old-version',
+      portions: [
+        {
+          age_group: '11-14',
+          yield_amount: yieldAmount,
+          dish_card_portion_variant_id: 'old-variant',
+          calculated_from: { portion_variant_id: 'old-variant', yield_amount: '180' },
+          nutrition: { kcal: '999', proteins: '9', fats: '9', carbs: '9' },
+        },
+      ],
+      ...overrides,
+    };
+  }
+
+  const unresolved = {
+    yield_amount: '',
+    dish_card_portion_variant_id: null,
+    calculated_from: null,
+    nutrition: { kcal: null, proteins: null, fats: null, carbs: null },
+  };
+
+  const casseroleVariants = [
+    variant('c-120', '100', '120'),
+    variant('c-140', '120', '140'),
+    variant('c-170', '150', '170'),
+    variant('c-240', '220', '240'),
+    variant('c-270', '250', '270'),
+  ];
+
+  it('casserole regression: old yield 150 does not select the 150 -> 170 variant', () => {
+    const { card, version } = cardVersion('casserole', 'casserole-v1', casseroleVariants);
+
+    const replaced = buildDishCardReplacement(oldDish('150'), card, version);
+
+    expect(replaced.dish_card_id).toBe('casserole');
+    expect(replaced.portions[0]).toMatchObject({ age_group: '11-14', ...unresolved });
+    expect(replaced.portions[0].dish_card_portion_variant_id).not.toBe('c-170');
+  });
+
+  it('uzvar regression: old yield 100 does not keep or select the 100 variant', () => {
+    const { card, version } = cardVersion('uzvar', 'uzvar-v1', [
+      variant('u-100', '100', '100'),
+      variant('u-150', '150', '150'),
+      variant('u-180', '180', '180'),
+      variant('u-200', '200', '200'),
+    ]);
+
+    const replaced = buildDishCardReplacement(oldDish('100'), card, version);
+
+    expect(replaced.portions[0]).toMatchObject(unresolved);
+  });
+
+  it('auto-selects the single variant mapped to the portion age group', () => {
+    const { card, version } = cardVersion('card-age', 'card-age-v1', [
+      variant('a-6', '150', '150', '6-11'),
+      variant('a-11', '200', '200', '11-14'),
+      variant('a-14', '250', '250', '14-18'),
+    ]);
+
+    const replaced = buildDishCardReplacement(oldDish('150'), card, version);
+
+    expect(replaced.portions[0]).toMatchObject({
+      yield_amount: '200',
+      dish_card_portion_variant_id: 'a-11',
+      calculated_from: null,
+      nutrition: { kcal: '2000', proteins: '1', fats: '1', carbs: '1' },
+    });
+  });
+
+  it('does not auto-select when several variants share the portion age group', () => {
+    const { card, version } = cardVersion('card-dup', 'card-dup-v1', [
+      variant('d-1', '150', '150', '11-14'),
+      variant('d-2', '200', '200', '11-14'),
+    ]);
+
+    expect(buildDishCardReplacement(oldDish('150'), card, version).portions[0]).toMatchObject(
+      unresolved
+    );
+  });
+
+  it('auto-selects the only variant of the technical card', () => {
+    const { card, version } = cardVersion('single', 'single-v1', [variant('s-1', '180', '200')]);
+
+    const replaced = buildDishCardReplacement(oldDish('180'), card, version);
+
+    expect(replaced.portions[0]).toMatchObject({
+      yield_amount: '200',
+      dish_card_portion_variant_id: 's-1',
+      calculated_from: null,
+    });
+  });
+
+  it('never falls back to the first variant when the mapping is ambiguous', () => {
+    const { card, version } = cardVersion('generic', 'generic-v1', [
+      variant('g-first', '100', '100'),
+      variant('g-second', '200', '200'),
+    ]);
+
+    for (const previousYield of ['', '999', '100']) {
+      const replaced = buildDishCardReplacement(oldDish(previousYield), card, version);
+      expect(replaced.portions[0].dish_card_portion_variant_id).toBeNull();
+      expect(replaced.portions[0].yield_amount).toBe('');
+    }
+  });
+
+  it('marks a replaced template dish as customized so its output can be entered', () => {
+    const { card, version } = cardVersion('casserole', 'casserole-v1', casseroleVariants);
+    const replaced = buildDishCardReplacement(oldDish('150'), card, version);
+
+    expect(replaced.is_school_customized).toBe(true);
+    expect(canEditDailyMenuItemYield(oldDish('150'))).toBe(false);
+    expect(canEditDailyMenuItemYield(replaced)).toBe(true);
+  });
+
+  it('reselecting the same card and version is a no-op', () => {
+    const current = oldDish('250/20', {
+      dish_card_id: 'casserole',
+      dish_card_version_id: 'casserole-v1',
+    });
+    const { card, version } = cardVersion('casserole', 'casserole-v1', casseroleVariants);
+
+    expect(buildDishCardReplacement(current, card, version)).toBe(current);
+  });
+
+  it('a newer version of the same card keeps the yield and matches only by output', () => {
+    const { card, version } = cardVersion('casserole', 'casserole-v2', casseroleVariants);
+
+    const byOutput = buildDishCardReplacement(
+      oldDish('250/20', { dish_card_id: 'casserole', dish_card_version_id: 'casserole-v1' }),
+      card,
+      version
+    );
+    expect(byOutput.portions[0]).toMatchObject({
+      yield_amount: '250/20',
+      dish_card_portion_variant_id: 'c-270',
+      calculated_from: null,
+    });
+
+    const byPortionOnly = buildDishCardReplacement(
+      oldDish('150', { dish_card_id: 'casserole', dish_card_version_id: 'casserole-v1' }),
+      card,
+      version
+    );
+    expect(byPortionOnly.portions[0]).toMatchObject({
+      yield_amount: '150',
+      dish_card_portion_variant_id: null,
+      calculated_from: null,
+    });
+  });
+
+  it('requires the operator to enter the output of an unresolved replaced dish', () => {
+    const { card, version } = cardVersion('casserole', 'casserole-v1', casseroleVariants);
+    const replaced = buildDishCardReplacement(oldDish('150'), card, version);
+    const props = renderPanel({ day: day([replaced]) });
+
+    const input = screen.getByLabelText('Вихід для 11-14 років');
+    expect(input).toHaveValue('');
+    expect(input).toHaveAttribute('aria-invalid', 'true');
+    expect(screen.getByRole('alert')).toHaveTextContent('Вкажіть вихід порції');
+
+    fireEvent.change(input, { target: { value: '250/20' } });
+    expect(props.onPortionYieldChange).toHaveBeenCalledWith('old-dish', 0, '250/20');
+  });
+});
+
+describe('school editor shows technical-card outputs', () => {
+  const casseroleVariants: PortionVariant[] = [
+    ['c-120', '100', '120'],
+    ['c-170', '150', '170'],
+    ['c-270', '250', '270'],
+  ].map(([id, portion, output]) => ({
+    id,
+    age_group: null,
+    portion_grams: portion,
+    output_grams: output,
+    nutrition: { kcal: output, proteins: '1', fats: '1', carbs: '1' },
+    normative_contributions: [],
+  }));
+
+  function replacedCasserole(yieldAmount = ''): DailyMenuItem {
+    versionsById.set('casserole-v1', {
+      ...dishVersion,
+      id: 'casserole-v1',
+      dish_card_id: 'casserole',
+      portion_variants: casseroleVariants,
+    });
+    return {
+      ...menuItem('old-dish'),
+      dish_card_id: 'casserole',
+      dish_card_version_id: 'casserole-v1',
+      name: 'Запіканка рисова',
+      is_school_customized: true,
+      portions: [
+        {
+          age_group: '6-11',
+          yield_amount: yieldAmount,
+          dish_card_portion_variant_id: null,
+          calculated_from: null,
+          nutrition: { kcal: null, proteins: null, fats: null, carbs: null },
+        },
+      ],
+    };
+  }
+
+  it('lists the card outputs in Ukrainian and selects one explicitly', async () => {
+    const props = renderPanel({ day: day([replacedCasserole()]) });
+
+    const select = await screen.findByLabelText('Варіант техкарти для 6-11 років');
+    expect(screen.getByRole('option', { name: 'Оберіть вихід з техкарти' })).toBeDisabled();
+    expect(screen.getByRole('option', { name: 'вихід 270 г · порція 250 г' })).toBeInTheDocument();
+
+    fireEvent.change(select, { target: { value: 'c-270' } });
+    expect(props.onPortionVariantSelect).toHaveBeenCalledWith(
+      'old-dish',
+      0,
+      expect.objectContaining({ id: 'c-270' }),
+      ''
+    );
+  });
+
+  it('typing a composite output links the variant whose output it sums to', async () => {
+    const props = renderPanel({ day: day([replacedCasserole()]) });
+    await screen.findByLabelText('Варіант техкарти для 6-11 років');
+
+    fireEvent.change(screen.getByLabelText('Вихід для 6-11 років'), {
+      target: { value: '250/20' },
+    });
+    expect(props.onPortionVariantSelect).toHaveBeenCalledWith(
+      'old-dish',
+      0,
+      expect.objectContaining({ id: 'c-270' }),
+      '250/20'
+    );
+
+    fireEvent.change(screen.getByLabelText('Вихід для 6-11 років'), { target: { value: '150' } });
+    expect(props.onPortionYieldChange).toHaveBeenCalledWith('old-dish', 0, '150');
+    expect(props.onPortionVariantSelect).not.toHaveBeenCalledWith(
+      'old-dish',
+      0,
+      expect.objectContaining({ id: 'c-170' }),
+      '150'
+    );
+  });
+
+  it('applies a chosen variant, keeping a composite output that sums to it', () => {
+    const portion = replacedCasserole('250/20').portions[0];
+
+    expect(applyPortionVariant(portion, casseroleVariants[2], '250/20')).toMatchObject({
+      yield_amount: '250/20',
+      dish_card_portion_variant_id: 'c-270',
+      calculated_from: null,
+      nutrition: { kcal: '270' },
+    });
+    expect(applyPortionVariant(portion, casseroleVariants[0], '250/20')).toMatchObject({
+      yield_amount: '120',
+      dish_card_portion_variant_id: 'c-120',
+    });
+  });
+
+  it('a typed output drops a stale dish reference and stale product contributions', () => {
+    const dish = replacedCasserole('270');
+    const stale = { ...dish.portions[0], dish_card_portion_variant_id: 'c-270' };
+
+    expect(applyPortionYield(dish, stale, '260')).toMatchObject({
+      yield_amount: '260',
+      dish_card_portion_variant_id: null,
+      calculated_from: null,
+      nutrition: { kcal: null },
+    });
+
+    const product = buildProductMenuItem(menuItem('new:bread'), ingredient);
+    const productPortion = {
+      ...product.portions[0],
+      yield_amount: '30',
+      normative_contributions: [
+        {
+          group_code: 'bread',
+          amount: '30',
+          unit: 'g',
+          basis: 'per_portion',
+          portion_equivalent: '1',
+        },
+      ],
+    } as MenuPortion;
+    expect(applyPortionYield(product, productPortion, '40')).toMatchObject({
+      yield_amount: '40',
+      normative_contributions: [],
+    });
+  });
+});
+
+describe('school product replacement', () => {
+  it('does not carry the previous dish output into a product', () => {
+    const replaced = buildProductMenuItem(menuItem(), ingredient);
+
+    expect(replaced).toMatchObject({
+      kind: 'product',
+      product_ingredient_id: 'bread',
+      is_school_customized: true,
+    });
+    expect(replaced.portions[0]).toMatchObject({
+      yield_amount: '',
+      dish_card_portion_variant_id: null,
+      calculated_from: null,
+      normative_contributions: [],
+    });
+    expect(canEditDailyMenuItemYield(replaced)).toBe(true);
+  });
+
+  it('reselecting the same product is a no-op', () => {
+    const bread: DailyMenuItem = {
+      ...menuItem(),
+      kind: 'product',
+      dish_card_id: null,
+      dish_card_version_id: null,
+      product_ingredient_id: 'bread',
+    };
+
+    expect(buildProductMenuItem(bread, ingredient)).toBe(bread);
+  });
 });

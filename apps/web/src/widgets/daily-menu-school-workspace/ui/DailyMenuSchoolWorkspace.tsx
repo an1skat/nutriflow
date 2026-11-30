@@ -9,7 +9,7 @@ import { AlertTriangle, Check, FileSpreadsheet, Lock, Save } from 'lucide-react'
 import { toast } from 'sonner';
 
 import { dishCardVersionQueryOptions } from '@/entities/recipe/api/RecipeQueries';
-import type { DishCard } from '@/entities/recipe/model/Recipe';
+import type { DishCard, PortionVariant } from '@/entities/recipe/model/Recipe';
 import { useOwnSchoolGroups } from '@/entities/school-group/api/SchoolGroupQueries';
 import type { SchoolGroup } from '@/entities/school-group/model/SchoolGroup';
 import {
@@ -17,7 +17,12 @@ import {
   useRegenerateDailyRequirements,
 } from '@/entities/weekly-menu/api/DailyMenuQueries';
 import { useWeeklyMenu, useWeeklyMenus } from '@/entities/weekly-menu/api/WeeklyMenuQueries';
-import type { DailyMenu, DailyMenuItem, WeeklyMenu } from '@/entities/weekly-menu/model/WeeklyMenu';
+import type {
+  DailyMenu,
+  DailyMenuItem,
+  MenuPortion,
+  WeeklyMenu,
+} from '@/entities/weekly-menu/model/WeeklyMenu';
 import { WEEKDAY_LABELS, getDefaultWeeklyMenuId } from '@/entities/weekly-menu/model/WeeklyMenu';
 import {
   clearDailyMenuDraft,
@@ -42,12 +47,14 @@ import { RequestError } from '@/shared/ui/RequestError';
 import type { CatalogSelection } from './daily-menu/DailyMenuContent';
 import {
   DayMenuPanel,
+  applyPortionVariant,
+  applyPortionYield,
   buildDailyMenuUpdatePayload,
   buildDishCardReplacement,
   buildProductMenuItem,
+  canEditDailyMenuItemYield,
   createNewDailyMenuItem,
   formatMenuDate,
-  isSchoolAddedDailyMenuItem,
   resequenceDayItemPositions,
   resolveDayDate,
   sortDays,
@@ -152,7 +159,9 @@ export function DailyMenuSchoolWorkspace({ admin }: { admin?: AdminDailyMenuCont
   const canGenerateActiveDay =
     !isActiveDayClosed &&
     (Boolean(activeDay?.not_served) ||
-      (activeDay?.items.some((item) => item.servings.some((serving) => serving.children_count > 0)) ??
+      (activeDay?.items.some((item) =>
+        item.servings.some((serving) => serving.children_count > 0)
+      ) ??
         false));
   const changeMenu = async (menuId: string) => {
     if (isDirty) {
@@ -257,7 +266,11 @@ export function DailyMenuSchoolWorkspace({ admin }: { admin?: AdminDailyMenuCont
     setIsDirty(true);
   };
 
-  const changePortionYield = (itemId: string, portionIndex: number, value: string) => {
+  const updatePortion = (
+    itemId: string,
+    portionIndex: number,
+    update: (item: DailyMenuItem, portion: MenuPortion) => MenuPortion
+  ) => {
     if (!activeDay || activeDay.closed_at || activeDay.not_served || adminReadOnly) {
       return;
     }
@@ -269,12 +282,12 @@ export function DailyMenuSchoolWorkspace({ admin }: { admin?: AdminDailyMenuCont
           : {
               ...day,
               items: day.items.map((item) =>
-                item.id !== itemId || !isSchoolAddedDailyMenuItem(item)
+                item.id !== itemId || !canEditDailyMenuItemYield(item)
                   ? item
                   : {
                       ...item,
                       portions: item.portions.map((portion, index) =>
-                        index === portionIndex ? { ...portion, yield_amount: value } : portion
+                        index === portionIndex ? update(item, portion) : portion
                       ),
                     }
               ),
@@ -283,6 +296,19 @@ export function DailyMenuSchoolWorkspace({ admin }: { admin?: AdminDailyMenuCont
     );
     setIsDirty(true);
   };
+
+  const changePortionYield = (itemId: string, portionIndex: number, value: string) =>
+    updatePortion(itemId, portionIndex, (item, portion) => applyPortionYield(item, portion, value));
+
+  const selectPortionVariant = (
+    itemId: string,
+    portionIndex: number,
+    variant: PortionVariant,
+    yieldAmount: string
+  ) =>
+    updatePortion(itemId, portionIndex, (_item, portion) =>
+      applyPortionVariant(portion, variant, yieldAmount)
+    );
 
   const buildDishCardMenuItem = async (
     currentItem: DailyMenuItem,
@@ -424,10 +450,9 @@ export function DailyMenuSchoolWorkspace({ admin }: { admin?: AdminDailyMenuCont
 
     const confirmed = await confirm({
       title: 'Закрити день?',
-      description:
-        activeDay.not_served
-          ? 'Усі зміни буде збережено, а попередні меню-вимоги очищено. Після закриття день без харчування не можна буде редагувати.'
-          : 'Усі зміни буде збережено, а фінальну меню-вимогу сформовано автоматично. Після закриття день не можна буде редагувати.',
+      description: activeDay.not_served
+        ? 'Усі зміни буде збережено, а попередні меню-вимоги очищено. Після закриття день без харчування не можна буде редагувати.'
+        : 'Усі зміни буде збережено, а фінальну меню-вимогу сформовано автоматично. Після закриття день не можна буде редагувати.',
       confirmLabel: 'Закрити день',
       variant: 'danger',
     });
@@ -456,7 +481,9 @@ export function DailyMenuSchoolWorkspace({ admin }: { admin?: AdminDailyMenuCont
       setSavedAt(updatedMenu.updated_at);
       setIsDirty(false);
       toast.success(
-        activeDay.not_served ? 'День без харчування закрито.' : 'День закрито, меню-вимогу сформовано.'
+        activeDay.not_served
+          ? 'День без харчування закрито.'
+          : 'День закрито, меню-вимогу сформовано.'
       );
     } catch (error) {
       const serverDays = prepareDailyMenuDays(sortDays(savedMenu.days), activeGroups);
@@ -607,6 +634,7 @@ export function DailyMenuSchoolWorkspace({ admin }: { admin?: AdminDailyMenuCont
               onAddItem={addItem}
               onRemoveItem={removeItem}
               onPortionYieldChange={changePortionYield}
+              onPortionVariantSelect={selectPortionVariant}
               onChildrenCountChange={changeChildrenCount}
             />
           </>
@@ -856,6 +884,7 @@ export function DailyMenuSchoolWorkspace({ admin }: { admin?: AdminDailyMenuCont
               onAddItem={addItem}
               onRemoveItem={removeItem}
               onPortionYieldChange={changePortionYield}
+              onPortionVariantSelect={selectPortionVariant}
               onChildrenCountChange={changeChildrenCount}
             />
           ) : null}

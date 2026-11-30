@@ -1,6 +1,6 @@
 'use client';
 
-import { useDeferredValue, useEffect, useState } from 'react';
+import { useDeferredValue, useEffect, useRef, useState } from 'react';
 
 import { useQuery } from '@tanstack/react-query';
 import { type UseFormRegisterReturn, type UseFormReturn, useWatch } from 'react-hook-form';
@@ -12,6 +12,7 @@ import {
   ingredientsQueryOptions,
 } from '@/entities/recipe/api/RecipeQueries';
 import type { Allergen } from '@/entities/recipe/model/Recipe';
+import { PortionVariantSelect } from '@/entities/recipe/ui/PortionVariantSelect';
 import { LoadingSpinner } from '@/shared/ui/LoadingSpinner';
 
 import type { WeeklyMenuFormValues } from '../../model/WeeklyMenuFormSchema';
@@ -19,6 +20,8 @@ import {
   applyDishCardProductSelection,
   applyDishCardSelection,
   applyIngredientSelection,
+  applyPortionVariantSelection,
+  menuItemPortionVariants,
   syncAllergensFromVersion,
   syncNutritionFromVersion,
 } from './WeeklyMenuItemMappers';
@@ -314,6 +317,8 @@ export function MenuItemReferenceSync({
     ...dishCardVersionQueryOptions(versionId),
     enabled: resolveReferences && versionId.length > 0,
   });
+  // Outputs seen when the stored references were last trusted or resolved, per version.
+  const syncedOutputs = useRef<{ versionId: string; yields: string[] } | null>(null);
 
   useEffect(() => {
     if (
@@ -365,7 +370,29 @@ export function MenuItemReferenceSync({
     }
 
     const currentItem = form.getValues(`days.${dayIndex}.items.${itemIndex}` as const);
-    syncNutritionFromVersion(form, dayIndex, itemIndex, currentItem, dishCardVersion.data);
+    const previous = syncedOutputs.current;
+    // First sync after loading: stored references are trusted. After that only a portion whose
+    // output is unchanged on the same version keeps its reference.
+    const trustedPortions = currentItem.portions.map(
+      (portion, portionIndex) =>
+        previous === null ||
+        (previous.versionId === dishCardVersion.data.id &&
+          previous.yields[portionIndex] === portion.yield_amount.trim())
+    );
+    syncNutritionFromVersion(
+      form,
+      dayIndex,
+      itemIndex,
+      currentItem,
+      dishCardVersion.data,
+      trustedPortions
+    );
+    syncedOutputs.current = {
+      versionId: dishCardVersion.data.id,
+      yields: form
+        .getValues(`days.${dayIndex}.items.${itemIndex}.portions` as const)
+        .map((portion) => portion.yield_amount.trim()),
+    };
     syncAllergensFromVersion(
       form,
       dayIndex,
@@ -386,6 +413,51 @@ export function MenuItemReferenceSync({
   ]);
 
   return null;
+}
+
+export function PortionVariantField({
+  form,
+  dayIndex,
+  itemIndex,
+  portionIndex,
+  readOnly,
+}: {
+  form: UseFormReturn<WeeklyMenuFormValues>;
+  dayIndex: number;
+  itemIndex: number;
+  portionIndex: number;
+  readOnly: boolean;
+}) {
+  const item = useWatch({
+    control: form.control,
+    name: `days.${dayIndex}.items.${itemIndex}` as const,
+  });
+  const versionId = item?.kind === 'dish_card' ? (item.dish_card_version_id ?? '') : '';
+  const version = useQuery({
+    ...dishCardVersionQueryOptions(versionId),
+    enabled: versionId.length > 0,
+  });
+  const portion = item?.portions[portionIndex];
+
+  if (!item || !portion || !version.data) {
+    return null;
+  }
+
+  return (
+    <div className="mt-1">
+      <PortionVariantSelect
+        variants={menuItemPortionVariants(item, version.data)}
+        ageGroup={portion.age_group}
+        yieldAmount={portion.yield_amount}
+        preferredVariantId={portion.dish_card_portion_variant_id}
+        disabled={readOnly}
+        ariaLabel={`Варіант техкарти для ${portion.age_group} років`}
+        onSelect={(variant) =>
+          applyPortionVariantSelection(form, dayIndex, itemIndex, portionIndex, variant)
+        }
+      />
+    </div>
+  );
 }
 
 export function NutritionCell({

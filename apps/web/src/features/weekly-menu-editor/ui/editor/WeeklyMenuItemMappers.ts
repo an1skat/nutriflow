@@ -1,5 +1,11 @@
 import type { UseFormReturn } from 'react-hook-form';
 
+import {
+  type PortionVariantResolution,
+  resolvePortionVariantForOutput,
+  resolveReplacementPortionVariant,
+  scaleNutritionValue,
+} from '@/entities/recipe/model/PortionResolution';
 import type {
   Allergen,
   DishCard,
@@ -11,228 +17,192 @@ import { normalizeGramAmount } from '@/shared/lib/Portion';
 
 import type { WeeklyMenuFormValues } from '../../model/WeeklyMenuFormSchema';
 
+type MenuForm = UseFormReturn<WeeklyMenuFormValues>;
+type FormItem = WeeklyMenuFormValues['days'][number]['items'][number];
+
+const PRODUCT_CARD_NUMBER = '12.01';
+
+/**
+ * Selecting a technical card. Reselecting the same card and version is a no-op. A newer
+ * version of the same card keeps the outputs (resolved again by output only). A DIFFERENT card
+ * never inherits the previous dish's outputs: they are cleared and `syncNutritionFromVersion`
+ * fills only unambiguous variants once the version is loaded.
+ */
 export function applyDishCardSelection(
-  form: UseFormReturn<WeeklyMenuFormValues>,
+  form: MenuForm,
   dayIndex: number,
   itemIndex: number,
   dishCard: DishCard
 ) {
-  form.getValues(`days.${dayIndex}.items.${itemIndex}.portions`).forEach((_, portionIndex) => {
-    form.setValue(
-      `days.${dayIndex}.items.${itemIndex}.portions.${portionIndex}.normative_contributions`,
-      [],
-      { shouldDirty: true }
+  const current = form.getValues(`days.${dayIndex}.items.${itemIndex}` as const);
+  const isSameDishCard = current.kind === 'dish_card' && current.dish_card_id === dishCard.id;
+
+  if (isSameDishCard && current.dish_card_version_id === dishCard.current_version_id) {
+    return;
+  }
+
+  current.portions.forEach((portion, portionIndex) => {
+    resetPortion(
+      form,
+      dayIndex,
+      itemIndex,
+      portionIndex,
+      isSameDishCard ? portion.yield_amount : ''
     );
   });
-  form.setValue(`days.${dayIndex}.items.${itemIndex}.kind`, 'dish_card', {
-    shouldDirty: true,
-  });
-  form.setValue(`days.${dayIndex}.items.${itemIndex}.dish_card_id`, dishCard.id, {
-    shouldDirty: true,
-  });
-  form.setValue(
-    `days.${dayIndex}.items.${itemIndex}.dish_card_version_id`,
-    dishCard.current_version_id,
-    { shouldDirty: true }
-  );
-  form.setValue(`days.${dayIndex}.items.${itemIndex}.recipe_card_number`, dishCard.card_number, {
-    shouldDirty: true,
-  });
-  form.setValue(`days.${dayIndex}.items.${itemIndex}.source_text`, dishCard.source ?? '', {
-    shouldDirty: true,
-  });
-  form.setValue(`days.${dayIndex}.items.${itemIndex}.name`, dishCard.name, {
-    shouldDirty: true,
-  });
-  form.setValue(`days.${dayIndex}.items.${itemIndex}.product_ingredient_id`, null, {
-    shouldDirty: true,
-  });
-  form.setValue(`days.${dayIndex}.items.${itemIndex}.product_name_snapshot`, '', {
-    shouldDirty: true,
-  });
-  form.setValue(`days.${dayIndex}.items.${itemIndex}.allergen_codes`, [], {
-    shouldDirty: true,
-  });
+  setItemField(form, dayIndex, itemIndex, 'kind', 'dish_card');
+  setItemField(form, dayIndex, itemIndex, 'dish_card_id', dishCard.id);
+  setItemField(form, dayIndex, itemIndex, 'dish_card_version_id', dishCard.current_version_id);
+  setItemField(form, dayIndex, itemIndex, 'recipe_card_number', dishCard.card_number);
+  setItemField(form, dayIndex, itemIndex, 'source_text', dishCard.source ?? '');
+  setItemField(form, dayIndex, itemIndex, 'name', dishCard.name);
+  setItemField(form, dayIndex, itemIndex, 'product_ingredient_id', null);
+  setItemField(form, dayIndex, itemIndex, 'product_name_snapshot', '');
+  setItemField(form, dayIndex, itemIndex, 'allergen_codes', []);
 }
 
+/** Choosing another product of a multi-product card (12.01) is a dish replacement too. */
 export function applyDishCardProductSelection(
-  form: UseFormReturn<WeeklyMenuFormValues>,
+  form: MenuForm,
   dayIndex: number,
   itemIndex: number,
   productName: string,
   version: DishCardVersion
 ) {
   const item = form.getValues(`days.${dayIndex}.items.${itemIndex}` as const);
-  const variants = productVariantsByName(version, productName);
+  if (item.name === productName) {
+    return;
+  }
 
-  form.setValue(`days.${dayIndex}.items.${itemIndex}.name`, productName, {
-    shouldDirty: true,
-  });
+  const variants = productVariantsByName(version, productName);
+  setItemField(form, dayIndex, itemIndex, 'name', productName);
   item.portions.forEach((portion, portionIndex) => {
-    const resolution = resolvePortionVariantByYield(variants, portion.yield_amount, null);
-    applyVariantToPortion(
-      form,
-      dayIndex,
-      itemIndex,
-      portionIndex,
-      portion.yield_amount,
-      resolution ?? undefined
-    );
+    const variant = resolveReplacementPortionVariant(portion.age_group, variants);
+    resetPortion(form, dayIndex, itemIndex, portionIndex, variant ? variant.output_grams : '');
+    if (variant) {
+      applyResolution(form, dayIndex, itemIndex, portionIndex, {
+        variant,
+        factor: 1,
+        isScaled: false,
+      });
+    }
   });
 }
 
+/** Industrial products have no variants: a different product never inherits the old output. */
 export function applyIngredientSelection(
-  form: UseFormReturn<WeeklyMenuFormValues>,
+  form: MenuForm,
   dayIndex: number,
   itemIndex: number,
   ingredient: Ingredient
 ) {
-  form.getValues(`days.${dayIndex}.items.${itemIndex}.portions`).forEach((_, portionIndex) => {
-    form.setValue(
-      `days.${dayIndex}.items.${itemIndex}.portions.${portionIndex}.normative_contributions`,
-      [],
-      { shouldDirty: true }
-    );
-  });
-  form.setValue(`days.${dayIndex}.items.${itemIndex}.kind`, 'product', {
-    shouldDirty: true,
-  });
-  form.setValue(`days.${dayIndex}.items.${itemIndex}.product_ingredient_id`, ingredient.id, {
-    shouldDirty: true,
-  });
-  form.setValue(`days.${dayIndex}.items.${itemIndex}.product_name_snapshot`, ingredient.name, {
-    shouldDirty: true,
-  });
-  form.setValue(`days.${dayIndex}.items.${itemIndex}.name`, ingredient.name, {
-    shouldDirty: true,
-  });
-  form.setValue(`days.${dayIndex}.items.${itemIndex}.source_text`, 'пром. вироб.', {
-    shouldDirty: true,
-  });
-  form.setValue(`days.${dayIndex}.items.${itemIndex}.dish_card_id`, null, {
-    shouldDirty: true,
-  });
-  form.setValue(`days.${dayIndex}.items.${itemIndex}.dish_card_version_id`, null, {
-    shouldDirty: true,
-  });
-  form.setValue(`days.${dayIndex}.items.${itemIndex}.recipe_card_number`, '', {
-    shouldDirty: true,
-  });
-  form.setValue(`days.${dayIndex}.items.${itemIndex}.allergen_codes`, [], {
-    shouldDirty: true,
-  });
-}
-type PortionVariantResolution = {
-  variant: PortionVariant;
-  factor: number;
-  isScaled: boolean;
-};
-
-function findExactPortionVariantByYield(
-  variants: PortionVariant[],
-  yieldAmount: string,
-  preferredVariantId: string | null
-) {
-  const target = normalizeGramAmount(yieldAmount);
-
-  if (target === null) {
-    return variants.find((variant) => variant.id === preferredVariantId) ?? null;
-  }
-
-  const outputMatches = variants.filter(
-    (variant) => normalizeGramAmount(variant.output_grams) === target
-  );
-
-  const portionMatches = variants.filter(
-    (variant) => normalizeGramAmount(variant.portion_grams) === target
-  );
-
-  for (const matches of [outputMatches, portionMatches]) {
-    const preferred = matches.find((variant) => variant.id === preferredVariantId);
-
-    if (preferred) {
-      return preferred;
-    }
-
-    if (matches[0]) {
-      return matches[0];
-    }
-  }
-
-  return null;
-}
-
-export function resolvePortionVariantByYield(
-  variants: PortionVariant[],
-  yieldAmount: string,
-  preferredVariantId: string | null
-): PortionVariantResolution | null {
-  const target = normalizeGramAmount(yieldAmount);
-  if (target === null || target <= 0) {
-    return null;
-  }
-
-  const exact = findExactPortionVariantByYield(variants, yieldAmount, preferredVariantId);
-  if (exact) {
-    return { variant: exact, factor: 1, isScaled: false };
-  }
-
-  const candidates = variants
-    .map((variant) => ({
-      variant,
-      output: normalizeGramAmount(variant.output_grams),
-    }))
-    .filter(
-      (candidate): candidate is { variant: PortionVariant; output: number } =>
-        candidate.output !== null && candidate.output > 0
-    )
-    .sort(
-      (left, right) =>
-        Math.abs(left.output - target) - Math.abs(right.output - target) ||
-        right.output - left.output
-    );
-
-  const nearest =
-    candidates.find((candidate) => candidate.variant.id === preferredVariantId) ?? candidates[0];
-  if (!nearest) {
-    return null;
-  }
-
-  return {
-    variant: nearest.variant,
-    factor: target / nearest.output,
-    isScaled: true,
-  };
-}
-export function syncNutritionFromVersion(
-  form: UseFormReturn<WeeklyMenuFormValues>,
-  dayIndex: number,
-  itemIndex: number,
-  item: WeeklyMenuFormValues['days'][number]['items'][number],
-  version: DishCardVersion
-) {
-  const variants =
-    item.recipe_card_number === '12.01'
-      ? productVariantsByName(version, item.name)
-      : version.portion_variants;
-  if (!variants.length) {
+  const current = form.getValues(`days.${dayIndex}.items.${itemIndex}` as const);
+  if (current.kind === 'product' && current.product_ingredient_id === ingredient.id) {
     return;
   }
 
-  item.portions.forEach((portion, portionIndex) => {
-    const resolution = resolvePortionVariantByYield(
-      variants,
-      portion.yield_amount,
-      portion.dish_card_portion_variant_id ?? portion.calculated_from?.portion_variant_id ?? null
-    );
+  current.portions.forEach((_portion, portionIndex) => {
+    resetPortion(form, dayIndex, itemIndex, portionIndex, '');
+  });
+  setItemField(form, dayIndex, itemIndex, 'kind', 'product');
+  setItemField(form, dayIndex, itemIndex, 'product_ingredient_id', ingredient.id);
+  setItemField(form, dayIndex, itemIndex, 'product_name_snapshot', ingredient.name);
+  setItemField(form, dayIndex, itemIndex, 'name', ingredient.name);
+  setItemField(form, dayIndex, itemIndex, 'source_text', 'пром. вироб.');
+  setItemField(form, dayIndex, itemIndex, 'dish_card_id', null);
+  setItemField(form, dayIndex, itemIndex, 'dish_card_version_id', null);
+  setItemField(form, dayIndex, itemIndex, 'recipe_card_number', '');
+  setItemField(form, dayIndex, itemIndex, 'allergen_codes', []);
+}
 
-    applyVariantToPortion(
+/** The operator picked one of the card's outputs from the variant list. */
+export function applyPortionVariantSelection(
+  form: MenuForm,
+  dayIndex: number,
+  itemIndex: number,
+  portionIndex: number,
+  variant: PortionVariant
+) {
+  const path = `days.${dayIndex}.items.${itemIndex}.portions.${portionIndex}` as const;
+  const currentYield = form.getValues(`${path}.yield_amount`);
+  const keepsWrittenYield =
+    normalizeGramAmount(currentYield) !== null &&
+    normalizeGramAmount(currentYield) === normalizeGramAmount(variant.output_grams);
+
+  form.setValue(`${path}.yield_amount`, keepsWrittenYield ? currentYield : variant.output_grams, {
+    shouldDirty: true,
+  });
+  form.setValue(`${path}.normative_contributions`, [], { shouldDirty: true });
+  applyResolution(form, dayIndex, itemIndex, portionIndex, { variant, factor: 1, isScaled: false });
+}
+
+/** Variants that can back this menu item (multi-product cards are narrowed to the product). */
+export function menuItemPortionVariants(
+  item: Pick<FormItem, 'recipe_card_number' | 'name'>,
+  version: DishCardVersion
+): PortionVariant[] {
+  return item.recipe_card_number === PRODUCT_CARD_NUMBER
+    ? productVariantsByName(version, item.name)
+    : version.portion_variants;
+}
+
+/**
+ * Keeps the item's portions consistent with the loaded version.
+ *
+ * - empty output: only an unambiguous variant is filled in (never the first variant);
+ * - `trustedPortions[i]`: the output is unchanged since the stored menu was loaded, so its
+ *   stored reference is left exactly as saved (historical data is not rewritten);
+ * - otherwise the entered output is resolved by output only, scaling when needed.
+ */
+export function syncNutritionFromVersion(
+  form: MenuForm,
+  dayIndex: number,
+  itemIndex: number,
+  item: FormItem,
+  version: DishCardVersion,
+  trustedPortions: boolean[] = []
+) {
+  const variants = menuItemPortionVariants(item, version);
+  if (!variants.length) {
+    return;
+  }
+  const variantIds = new Set(variants.map((variant) => variant.id));
+
+  item.portions.forEach((portion, portionIndex) => {
+    if (!portion.yield_amount.trim()) {
+      const variant = resolveReplacementPortionVariant(portion.age_group, variants);
+      if (variant) {
+        form.setValue(
+          `days.${dayIndex}.items.${itemIndex}.portions.${portionIndex}.yield_amount`,
+          variant.output_grams,
+          { shouldDirty: true }
+        );
+        applyResolution(form, dayIndex, itemIndex, portionIndex, {
+          variant,
+          factor: 1,
+          isScaled: false,
+        });
+      }
+      return;
+    }
+
+    const storedVariantId =
+      portion.dish_card_portion_variant_id ?? portion.calculated_from?.portion_variant_id ?? null;
+    if (trustedPortions[portionIndex] && storedVariantId && variantIds.has(storedVariantId)) {
+      return;
+    }
+
+    applyResolution(
       form,
       dayIndex,
       itemIndex,
       portionIndex,
-      portion.yield_amount,
-      resolution ?? undefined
+      resolvePortionVariantForOutput(
+        variants,
+        portion.yield_amount,
+        portion.age_group,
+        portion.dish_card_portion_variant_id
+      )
     );
   });
 }
@@ -247,7 +217,7 @@ function productVariantsByName(version: DishCardVersion, productName: string) {
 }
 
 export function syncAllergensFromVersion(
-  form: UseFormReturn<WeeklyMenuFormValues>,
+  form: MenuForm,
   dayIndex: number,
   itemIndex: number,
   currentCodes: string[],
@@ -272,69 +242,68 @@ export function syncAllergensFromVersion(
   });
 }
 
-function applyVariantToPortion(
-  form: UseFormReturn<WeeklyMenuFormValues>,
+function applyResolution(
+  form: MenuForm,
   dayIndex: number,
   itemIndex: number,
   portionIndex: number,
-  currentYieldAmount: string,
-  resolution: PortionVariantResolution | undefined
+  resolution: PortionVariantResolution | null
 ) {
+  const path = `days.${dayIndex}.items.${itemIndex}.portions.${portionIndex}` as const;
   const variant = resolution?.variant;
-  const nutrition = resolution?.isScaled
-    ? {
-        kcal: scaleNutritionValue(variant?.nutrition.kcal, resolution.factor),
-        proteins: scaleNutritionValue(variant?.nutrition.proteins, resolution.factor),
-        fats: scaleNutritionValue(variant?.nutrition.fats, resolution.factor),
-        carbs: scaleNutritionValue(variant?.nutrition.carbs, resolution.factor),
-      }
-    : variant?.nutrition;
+  const factor = resolution?.factor ?? 1;
 
   form.setValue(
-    `days.${dayIndex}.items.${itemIndex}.portions.${portionIndex}.dish_card_portion_variant_id`,
+    `${path}.dish_card_portion_variant_id`,
     resolution && !resolution.isScaled ? (variant?.id ?? null) : null
   );
   form.setValue(
-    `days.${dayIndex}.items.${itemIndex}.portions.${portionIndex}.calculated_from`,
+    `${path}.calculated_from`,
     resolution?.isScaled && variant
-      ? {
-          portion_variant_id: variant.id,
-          yield_amount: variant.output_grams,
-        }
+      ? { portion_variant_id: variant.id, yield_amount: variant.output_grams }
       : null
   );
+  form.setValue(`${path}.nutrition.kcal`, scaleNutritionValue(variant?.nutrition.kcal, factor));
   form.setValue(
-    `days.${dayIndex}.items.${itemIndex}.portions.${portionIndex}.nutrition.kcal`,
-    nutrition?.kcal ?? ''
+    `${path}.nutrition.proteins`,
+    scaleNutritionValue(variant?.nutrition.proteins, factor)
   );
-  form.setValue(
-    `days.${dayIndex}.items.${itemIndex}.portions.${portionIndex}.nutrition.proteins`,
-    nutrition?.proteins ?? ''
-  );
-  form.setValue(
-    `days.${dayIndex}.items.${itemIndex}.portions.${portionIndex}.nutrition.fats`,
-    nutrition?.fats ?? ''
-  );
-  form.setValue(
-    `days.${dayIndex}.items.${itemIndex}.portions.${portionIndex}.nutrition.carbs`,
-    nutrition?.carbs ?? ''
-  );
-
-  if (!currentYieldAmount.trim() && variant?.output_grams) {
-    form.setValue(
-      `days.${dayIndex}.items.${itemIndex}.portions.${portionIndex}.yield_amount`,
-      variant.output_grams,
-      { shouldDirty: true }
-    );
-  }
+  form.setValue(`${path}.nutrition.fats`, scaleNutritionValue(variant?.nutrition.fats, factor));
+  form.setValue(`${path}.nutrition.carbs`, scaleNutritionValue(variant?.nutrition.carbs, factor));
 }
 
-function scaleNutritionValue(value: string | undefined, factor: number) {
-  const numericValue = Number(value);
-  if (!Number.isFinite(numericValue)) {
-    return '';
-  }
+function resetPortion(
+  form: MenuForm,
+  dayIndex: number,
+  itemIndex: number,
+  portionIndex: number,
+  yieldAmount: string
+) {
+  const path = `days.${dayIndex}.items.${itemIndex}.portions.${portionIndex}` as const;
+  form.setValue(`${path}.yield_amount`, yieldAmount, { shouldDirty: true });
+  form.setValue(`${path}.dish_card_portion_variant_id`, null, { shouldDirty: true });
+  form.setValue(`${path}.calculated_from`, null, { shouldDirty: true });
+  form.setValue(`${path}.normative_contributions`, [], { shouldDirty: true });
+  form.setValue(`${path}.nutrition.kcal`, '', { shouldDirty: true });
+  form.setValue(`${path}.nutrition.proteins`, '', { shouldDirty: true });
+  form.setValue(`${path}.nutrition.fats`, '', { shouldDirty: true });
+  form.setValue(`${path}.nutrition.carbs`, '', { shouldDirty: true });
+}
 
-  const scaled = Math.round((numericValue * factor + Number.EPSILON) * 100) / 100;
-  return String(scaled);
+function setItemField<
+  Field extends
+    | 'kind'
+    | 'dish_card_id'
+    | 'dish_card_version_id'
+    | 'recipe_card_number'
+    | 'source_text'
+    | 'name'
+    | 'product_ingredient_id'
+    | 'product_name_snapshot'
+    | 'allergen_codes',
+>(form: MenuForm, dayIndex: number, itemIndex: number, field: Field, value: FormItem[Field]) {
+  // react-hook-form's path typing cannot follow the generic field name.
+  form.setValue(`days.${dayIndex}.items.${itemIndex}.${field}` as never, value as never, {
+    shouldDirty: true,
+  });
 }

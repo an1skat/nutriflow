@@ -22,6 +22,7 @@ import {
   IngredientLookupField,
   MenuItemReferenceSync,
   NutritionCell,
+  PortionVariantField,
   ReadonlyFieldValue,
   ReadonlyReferenceField,
 } from './WeeklyMenuItemFields';
@@ -488,6 +489,17 @@ export function DailyMenuDayEditor({
                                         {portion.yield_amount}
                                       </div>
                                     )}
+                                    {allowValueEdits &&
+                                    recipeCatalogEnabled &&
+                                    item?.kind === 'dish_card' ? (
+                                      <PortionVariantField
+                                        form={form}
+                                        dayIndex={dayIndex}
+                                        itemIndex={itemIndex}
+                                        portionIndex={portionIndex}
+                                        readOnly={!allowValueEdits}
+                                      />
+                                    ) : null}
                                     {portionErrors?.yield_amount &&
                                     validationFocus?.fieldPath ===
                                       portionPath(

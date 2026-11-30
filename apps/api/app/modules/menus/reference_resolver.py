@@ -1,4 +1,7 @@
+from collections.abc import Mapping
 from dataclasses import dataclass
+from decimal import Decimal
+from enum import StrEnum
 
 from beanie import PydanticObjectId
 
@@ -6,6 +9,7 @@ from app.modules.menus.models import (
     DailyMenuItem,
     MenuItemKind,
     MenuNutrition,
+    MenuPortion,
     MenuPortionCalculationSource,
 )
 from app.modules.nutrition.contributions import product_portion_contributions
@@ -16,8 +20,11 @@ from app.modules.recipe.models import (
     DishCardVersion,
     DishCardVersionStatus,
     Ingredient,
+    PortionVariant,
     is_current_draft,
+    parse_menu_yield_grams,
     resolve_portion_variant_by_yield,
+    resolve_portion_variant_for_output,
     scale_nutrition,
 )
 
@@ -144,16 +151,47 @@ class MenuReferenceCatalog:
         ]
 
 
-async def resolve_menu_item_references(items: list[DailyMenuItem]) -> None:
+class PortionResolutionPolicy(StrEnum):
+    """How a portion's yield is mapped to a technical-card variant.
+
+    LEGACY: workbook imports and publish/assignment validation. Matches ``output_grams``
+        and then ``portion_grams``; a submitted variant ID can steer scaling.
+    EXPLICIT_OUTPUT: interactive menu editing. The entered output is the source of
+        truth; see ``resolve_portion_variant_for_output``.
+    """
+
+    LEGACY = "legacy"
+    EXPLICIT_OUTPUT = "explicit_output"
+
+
+async def resolve_menu_item_references(
+    items: list[DailyMenuItem],
+    *,
+    policy: PortionResolutionPolicy = PortionResolutionPolicy.LEGACY,
+    previous_items: Mapping[PydanticObjectId, DailyMenuItem] | None = None,
+) -> None:
+    """Resolve catalog references in place.
+
+    ``previous_items`` (stored items by ID) protects saved data: a dish portion whose card,
+    version, name, age group and yield are unchanged keeps its stored variant reference and
+    only refreshes nutrition from it, whatever variant ID the client sends back.
+    """
+    previous_items = previous_items or {}
     catalog = await MenuReferenceCatalog.load(items)
     for item in items:
+        previous_item = previous_items.get(item.id)
         if item.kind == MenuItemKind.PRODUCT:
+            lookup_name = item.product_name_snapshot or item.name
             for portion in item.portions:
                 portion.dish_card_portion_variant_id = None
                 portion.calculated_from = None
-                if not portion.normative_contributions:
+                if not portion.normative_contributions or (
+                    policy == PortionResolutionPolicy.EXPLICIT_OUTPUT
+                    and previous_item is not None
+                    and not _same_product_portion(previous_item, item, portion)
+                ):
                     portion.normative_contributions = product_portion_contributions(
-                        item.product_name_snapshot or item.name, portion.yield_amount
+                        lookup_name, portion.yield_amount
                     )
             ingredient = catalog.product_ingredient(item)
             if item.product_ingredient_id is not None and ingredient is None:
@@ -189,16 +227,29 @@ async def resolve_menu_item_references(items: list[DailyMenuItem]) -> None:
             )
 
         for portion in item.portions:
-            preferred_variant_id = portion.dish_card_portion_variant_id or named_portion_variant_id(
-                version,
-                item.name,
-                portion.yield_amount,
-            )
-            resolution = resolve_portion_variant_by_yield(
-                version.portion_variants,
-                portion.yield_amount,
-                preferred_variant_id=preferred_variant_id,
-            )
+            stored_portion = _unchanged_stored_dish_portion(previous_item, item, portion)
+            if stored_portion is not None and _restore_stored_resolution(
+                portion, stored_portion, version
+            ):
+                continue
+
+            if policy == PortionResolutionPolicy.EXPLICIT_OUTPUT:
+                resolution = resolve_portion_variant_for_output(
+                    named_portion_variants(version, item.name) or version.portion_variants,
+                    portion.yield_amount,
+                    age_group=portion.age_group,
+                    preferred_variant_id=portion.dish_card_portion_variant_id,
+                )
+            else:
+                preferred_variant_id = (
+                    portion.dish_card_portion_variant_id
+                    or named_portion_variant_id(version, item.name, portion.yield_amount)
+                )
+                resolution = resolve_portion_variant_by_yield(
+                    version.portion_variants,
+                    portion.yield_amount,
+                    preferred_variant_id=preferred_variant_id,
+                )
             if resolution is None:
                 portion.dish_card_portion_variant_id = None
                 portion.calculated_from = None
@@ -220,6 +271,80 @@ async def resolve_menu_item_references(items: list[DailyMenuItem]) -> None:
 
         if not item.allergen_codes:
             item.allergen_codes = catalog.allergen_codes(version)
+
+
+def _same_product_portion(
+    previous_item: DailyMenuItem,
+    item: DailyMenuItem,
+    portion: MenuPortion,
+) -> bool:
+    previous_portion = _portion_for_age_group(previous_item, portion)
+    return (
+        previous_item.kind == MenuItemKind.PRODUCT
+        and previous_item.product_ingredient_id == item.product_ingredient_id
+        and (previous_item.product_name_snapshot or previous_item.name)
+        == (item.product_name_snapshot or item.name)
+        and previous_portion is not None
+        and previous_portion.yield_amount.strip() == portion.yield_amount.strip()
+    )
+
+
+def _unchanged_stored_dish_portion(
+    previous_item: DailyMenuItem | None,
+    item: DailyMenuItem,
+    portion: MenuPortion,
+) -> MenuPortion | None:
+    if (
+        previous_item is None
+        or previous_item.kind != MenuItemKind.DISH_CARD
+        or previous_item.dish_card_id != item.dish_card_id
+        or previous_item.dish_card_version_id != item.dish_card_version_id
+        or previous_item.name != item.name
+    ):
+        return None
+    previous_portion = _portion_for_age_group(previous_item, portion)
+    if (
+        previous_portion is None
+        or previous_portion.yield_amount.strip() != portion.yield_amount.strip()
+    ):
+        return None
+    return previous_portion
+
+
+def _restore_stored_resolution(
+    portion: MenuPortion,
+    stored: MenuPortion,
+    version: DishCardVersion,
+) -> bool:
+    """Keep the stored variant reference; refresh nutrition from it. False if it is gone."""
+    variants_by_id = {variant.id: variant for variant in version.portion_variants}
+    if stored.calculated_from is not None:
+        variant = variants_by_id.get(stored.calculated_from.portion_variant_id)
+        target = parse_menu_yield_grams(portion.yield_amount)
+        source = parse_menu_yield_grams(stored.calculated_from.yield_amount)
+        if variant is None or target is None or source is None or source <= 0:
+            return False
+        portion.dish_card_portion_variant_id = None
+        portion.calculated_from = stored.calculated_from.model_copy(deep=True)
+        nutrition = scale_nutrition(variant.nutrition, target / source)
+    elif stored.dish_card_portion_variant_id is not None:
+        variant = variants_by_id.get(stored.dish_card_portion_variant_id)
+        if variant is None:
+            return False
+        portion.dish_card_portion_variant_id = variant.id
+        portion.calculated_from = None
+        nutrition = scale_nutrition(variant.nutrition, Decimal("1"))
+    else:
+        return False
+    portion.nutrition = MenuNutrition(**nutrition.model_dump())
+    return True
+
+
+def _portion_for_age_group(item: DailyMenuItem, portion: MenuPortion) -> MenuPortion | None:
+    return next(
+        (candidate for candidate in item.portions if candidate.age_group == portion.age_group),
+        None,
+    )
 
 
 async def _load_ingredients(
@@ -305,6 +430,17 @@ def named_portion_variant_id(
         yield_amount,
     )
     return resolution.variant.id if resolution is not None else None
+
+
+def named_portion_variants(version: DishCardVersion, item_name: str) -> list[PortionVariant]:
+    """Variants of a multi-product card (e.g. 12.01 fruit) that belong to this item name."""
+    normalized_name = normalize_portion_variant_name(item_name)
+    matching_ids = {
+        amount.portion_variant_id
+        for amount in version.ingredient_amounts
+        if normalize_portion_variant_name(amount.ingredient_name_snapshot) == normalized_name
+    }
+    return [variant for variant in version.portion_variants if variant.id in matching_ids]
 
 
 def normalize_portion_variant_name(value: str) -> str:

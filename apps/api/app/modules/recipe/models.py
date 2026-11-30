@@ -256,6 +256,63 @@ def resolve_portion_variant_by_yield(
     )
 
 
+def resolve_portion_variant_for_output(
+    portion_variants: list[PortionVariant],
+    yield_amount: str,
+    *,
+    age_group: AgeGroup | None = None,
+    preferred_variant_id: PydanticObjectId | None = None,
+) -> PortionVariantResolution | None:
+    """Resolve a variant for an output entered explicitly while editing a menu.
+
+    Unlike the legacy import policy (``resolve_portion_variant_by_yield``):
+    - only ``output_grams`` is compared; ``portion_grams`` never matches an output;
+    - a preferred (possibly stale) variant ID only breaks ties between variants that
+      already have exactly this output, and never selects the scaling source;
+    - without an exact output the nearest output is scaled proportionally, staying
+      within the portion's age-group variants when the card has any.
+    """
+    target = parse_menu_yield_grams(yield_amount)
+    if target is None or target <= 0:
+        return None
+
+    exact = [variant for variant in portion_variants if variant.output_grams == target]
+    if exact:
+        chosen = (
+            next((variant for variant in exact if variant.id == preferred_variant_id), None)
+            or next(
+                (
+                    variant
+                    for variant in exact
+                    if age_group is not None and variant.age_group == age_group
+                ),
+                None,
+            )
+            or exact[0]
+        )
+        return PortionVariantResolution(variant=chosen, factor=Decimal("1"), is_scaled=False)
+
+    candidates = [variant for variant in portion_variants if variant.output_grams > 0]
+    same_age_group = [
+        variant
+        for variant in candidates
+        if age_group is not None and variant.age_group == age_group
+    ]
+    pool = same_age_group or candidates
+    if not pool:
+        return None
+
+    nearest = min(
+        pool,
+        key=lambda variant: (abs(variant.output_grams - target), -variant.output_grams),
+    )
+    return PortionVariantResolution(
+        variant=nearest,
+        factor=target / nearest.output_grams,
+        is_scaled=True,
+    )
+
+
 NUTRITION_QUANTUM = Decimal("0.01")
 
 

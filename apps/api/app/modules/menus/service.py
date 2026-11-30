@@ -60,6 +60,7 @@ from app.modules.menus.models import (
 )
 from app.modules.menus.reference_resolver import (
     MenuReferenceError,
+    PortionResolutionPolicy,
     resolve_menu_item_references,
 )
 from app.modules.menus.schemas import (
@@ -181,6 +182,7 @@ async def create_weekly_menu(
     data: CreateWeeklyMenuRequest,
     *,
     current_user: User,
+    portion_policy: PortionResolutionPolicy = PortionResolutionPolicy.EXPLICIT_OUTPUT,
 ) -> WeeklyMenu:
     await _ensure_menu_permission(current_user)
 
@@ -195,7 +197,7 @@ async def create_weekly_menu(
         cycle_week=data.cycle_week,
         starts_on=data.starts_on,
         ends_on=data.ends_on,
-        days=await _to_daily_menus(data.days),
+        days=await _to_daily_menus(data.days, policy=portion_policy),
         notes=data.notes,
         source_file_name=data.source_file_name,
         source_sheet_name=data.source_sheet_name,
@@ -264,7 +266,7 @@ async def update_weekly_menu(
                 open_days,
                 school=active_school,
             )
-            converted_days = await _to_daily_menus(open_days)
+            converted_days = await _to_daily_menus(open_days, previous_days=previous_days)
             previous_items_by_id = {item.id: item for day in previous_days for item in day.items}
             for day in converted_days:
                 for item in day.items:
@@ -283,7 +285,7 @@ async def update_weekly_menu(
             converted_days.sort(key=lambda day: list(Weekday).index(day.weekday))
             _copy_day_close_metadata(previous_days, converted_days)
     elif "days" in data.model_fields_set:
-        converted_days = await _to_daily_menus(data.days or [])
+        converted_days = await _to_daily_menus(data.days or [], previous_days=previous_days)
         if menu.school_id is None and menu.source_menu_id is None:
             for day in converted_days:
                 for item in day.items:
@@ -1282,7 +1284,11 @@ async def create_weekly_menu_from_import(
 
     menu_request = deepcopy(preview.menus[0].menu)
     menu_request.school_id = school_id
-    return await create_weekly_menu(menu_request, current_user=current_user)
+    return await create_weekly_menu(
+        menu_request,
+        current_user=current_user,
+        portion_policy=PortionResolutionPolicy.LEGACY,
+    )
 
 
 async def commit_weekly_menu_import(
@@ -1364,7 +1370,11 @@ async def commit_weekly_menu_import(
         for payload in payloads:
             menu_request = CreateWeeklyMenuRequest.model_validate(payload)
             menu_request.school_id = school_id
-            menu = await create_weekly_menu(menu_request, current_user=current_user)
+            menu = await create_weekly_menu(
+                menu_request,
+                current_user=current_user,
+                portion_policy=PortionResolutionPolicy.LEGACY,
+            )
             menus.append(menu)
             created_menu_ids.append(menu.id)
     except Exception as exc:
@@ -1506,7 +1516,12 @@ async def _preview_weekly_menu_workbook_with_references(
     return preview
 
 
-async def _to_daily_menus(data: list[DailyMenuPayload]) -> list[DailyMenu]:
+async def _to_daily_menus(
+    data: list[DailyMenuPayload],
+    *,
+    policy: PortionResolutionPolicy = PortionResolutionPolicy.EXPLICIT_OUTPUT,
+    previous_days: list[DailyMenu] | None = None,
+) -> list[DailyMenu]:
     days = [
         DailyMenu(
             not_served=day.not_served,
@@ -1521,7 +1536,13 @@ async def _to_daily_menus(data: list[DailyMenuPayload]) -> list[DailyMenu]:
         for day in data
     ]
     try:
-        await resolve_menu_item_references([item for day in days for item in day.items])
+        await resolve_menu_item_references(
+            [item for day in days for item in day.items],
+            policy=policy,
+            previous_items={
+                item.id: item for day in previous_days or [] for item in day.items
+            },
+        )
     except MenuReferenceError as exc:
         raise MenuValidationError(str(exc)) from exc
 

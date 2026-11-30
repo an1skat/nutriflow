@@ -3,15 +3,25 @@
 import type { ReactNode } from 'react';
 import { useEffect, useRef, useState } from 'react';
 
+import { useQuery } from '@tanstack/react-query';
 import { Check, ChevronDown, Filter, Package, Trash2, Utensils } from 'lucide-react';
 
-import { useDishCards, useIngredients } from '@/entities/recipe/api/RecipeQueries';
+import {
+  dishCardVersionQueryOptions,
+  useDishCards,
+  useIngredients,
+} from '@/entities/recipe/api/RecipeQueries';
+import {
+  resolvePortionVariantForOutput,
+  resolveReplacementPortionVariant,
+} from '@/entities/recipe/model/PortionResolution';
 import type {
   DishCard,
   DishCardVersion,
   Ingredient,
   PortionVariant,
 } from '@/entities/recipe/model/Recipe';
+import { PortionVariantSelect } from '@/entities/recipe/ui/PortionVariantSelect';
 import type { SchoolGroup } from '@/entities/school-group/model/SchoolGroup';
 import type {
   DailyMenu,
@@ -52,6 +62,7 @@ export function DayMenuPanel({
   onAddItem,
   onRemoveItem,
   onPortionYieldChange,
+  onPortionVariantSelect,
   onChildrenCountChange,
 }: {
   day: DailyMenu;
@@ -62,6 +73,12 @@ export function DayMenuPanel({
   onAddItem: (item: CatalogSelection) => Promise<void>;
   onRemoveItem: (itemId: string) => void;
   onPortionYieldChange: (itemId: string, portionIndex: number, value: string) => void;
+  onPortionVariantSelect?: (
+    itemId: string,
+    portionIndex: number,
+    variant: PortionVariant,
+    yieldAmount: string
+  ) => void;
   onChildrenCountChange: (group: SchoolGroup, childrenCount: number) => void;
 }) {
   const [isAddPickerOpen, setIsAddPickerOpen] = useState(false);
@@ -146,8 +163,14 @@ export function DayMenuPanel({
               onDishChange={(selectedItem) => void onDishChange(item.id, selectedItem)}
               onRemove={() => onRemoveItem(item.id)}
               onPortionYieldChange={
-                isSchoolAddedDailyMenuItem(item)
+                canEditDailyMenuItemYield(item)
                   ? (portionIndex, value) => onPortionYieldChange(item.id, portionIndex, value)
+                  : undefined
+              }
+              onPortionVariantSelect={
+                canEditDailyMenuItemYield(item) && onPortionVariantSelect
+                  ? (portionIndex, variant, yieldAmount) =>
+                      onPortionVariantSelect(item.id, portionIndex, variant, yieldAmount)
                   : undefined
               }
             />
@@ -178,14 +201,21 @@ function DishRow({
   onDishChange,
   onRemove,
   onPortionYieldChange,
+  onPortionVariantSelect,
 }: {
   item: DailyMenuItem;
   readOnly: boolean;
   onDishChange: (item: CatalogSelection) => void;
   onRemove?: () => void;
   onPortionYieldChange?: (portionIndex: number, value: string) => void;
+  onPortionVariantSelect?: (
+    portionIndex: number,
+    variant: PortionVariant,
+    yieldAmount: string
+  ) => void;
 }) {
   const isSchoolAdded = isSchoolAddedDailyMenuItem(item);
+  const onYieldChange = readOnly ? undefined : onPortionYieldChange;
 
   return (
     <article className={`p-4 ${readOnly ? 'bg-slate-100 text-slate-500' : 'bg-white'}`}>
@@ -215,10 +245,16 @@ function DishRow({
             <p className="text-[11px] font-bold uppercase tracking-wide text-slate-500">Техкарта</p>
             <p className="mt-1 text-sm font-bold text-slate-900">{getTechnicalCardLabel(item)}</p>
           </div>
-          <NutritionSummary
-            portions={item.portions}
-            onYieldChange={readOnly ? undefined : onPortionYieldChange}
-          />
+          {onYieldChange && item.kind === 'dish_card' && item.dish_card_version_id ? (
+            <EditableDishCardNutrition
+              versionId={item.dish_card_version_id}
+              portions={item.portions}
+              onYieldChange={onYieldChange}
+              onVariantSelect={onPortionVariantSelect}
+            />
+          ) : (
+            <NutritionSummary portions={item.portions} onYieldChange={onYieldChange} />
+          )}
         </div>
       </div>
     </article>
@@ -509,13 +545,56 @@ function CatalogSectionTitle({ children }: { children: ReactNode }) {
   );
 }
 
-function NutritionSummary({
+function EditableDishCardNutrition({
+  versionId,
   portions,
   onYieldChange,
+  onVariantSelect,
+}: {
+  versionId: string;
+  portions: MenuPortion[];
+  onYieldChange: (portionIndex: number, value: string) => void;
+  onVariantSelect?: (portionIndex: number, variant: PortionVariant, yieldAmount: string) => void;
+}) {
+  const version = useQuery(dishCardVersionQueryOptions(versionId));
+
+  return (
+    <NutritionSummary
+      portions={portions}
+      variants={version.data?.portion_variants ?? []}
+      onYieldChange={onYieldChange}
+      onVariantSelect={onVariantSelect}
+    />
+  );
+}
+
+function NutritionSummary({
+  portions,
+  variants = [],
+  onYieldChange,
+  onVariantSelect,
 }: {
   portions: MenuPortion[];
+  variants?: PortionVariant[];
   onYieldChange?: (portionIndex: number, value: string) => void;
+  onVariantSelect?: (portionIndex: number, variant: PortionVariant, yieldAmount: string) => void;
 }) {
+  const hasMissingYield =
+    Boolean(onYieldChange) &&
+    portions.some((portion) => !isValidPortionYield(portion.yield_amount));
+  const canSelectVariant = Boolean(onYieldChange && onVariantSelect && variants.length);
+
+  const changeYield = (portion: MenuPortion, portionIndex: number, value: string) => {
+    const resolution = canSelectVariant
+      ? resolvePortionVariantForOutput(variants, value, portion.age_group, null)
+      : null;
+    if (resolution && !resolution.isScaled && onVariantSelect) {
+      onVariantSelect(portionIndex, resolution.variant, value);
+      return;
+    }
+    onYieldChange?.(portionIndex, value);
+  };
+
   return (
     <div className="border border-slate-200 bg-slate-50 p-3">
       <p className="text-[11px] font-bold uppercase tracking-wide text-slate-500">КБЖВ</p>
@@ -528,34 +607,86 @@ function NutritionSummary({
             <span className="font-bold text-slate-700">{AGE_GROUP_LABELS[portion.age_group]}</span>
             <span className="flex flex-wrap items-center justify-end gap-2 tabular-nums text-slate-600">
               {onYieldChange ? (
-                <label className="flex items-center gap-1">
-                  <span>Вихід</span>
-                  <input
-                    type="text"
-                    inputMode="decimal"
-                    className="nf-input h-8 w-20 px-2 py-1"
-                    aria-label={`Вихід для ${AGE_GROUP_LABELS[portion.age_group]}`}
-                    value={portion.yield_amount}
-                    onChange={(event) => onYieldChange(portionIndex, event.target.value)}
-                  />
-                </label>
+                <>
+                  {canSelectVariant && onVariantSelect ? (
+                    <PortionVariantSelect
+                      variants={variants}
+                      ageGroup={portion.age_group}
+                      yieldAmount={portion.yield_amount}
+                      preferredVariantId={portion.dish_card_portion_variant_id}
+                      ariaLabel={`Варіант техкарти для ${AGE_GROUP_LABELS[portion.age_group]}`}
+                      className="nf-input h-8 w-auto max-w-56 px-2 py-1"
+                      onSelect={(variant) =>
+                        onVariantSelect(portionIndex, variant, portion.yield_amount)
+                      }
+                    />
+                  ) : null}
+                  <label className="flex items-center gap-1">
+                    <span>Вихід</span>
+                    <input
+                      type="text"
+                      inputMode="decimal"
+                      className="nf-input h-8 w-20 px-2 py-1"
+                      aria-label={`Вихід для ${AGE_GROUP_LABELS[portion.age_group]}`}
+                      aria-invalid={isValidPortionYield(portion.yield_amount) ? undefined : 'true'}
+                      placeholder="напр. 250/20"
+                      value={portion.yield_amount}
+                      onChange={(event) => changeYield(portion, portionIndex, event.target.value)}
+                    />
+                  </label>
+                </>
               ) : (
                 `${portion.yield_amount} г`
               )}
               <span>{displayNutrition(portion)}</span>
+              {portion.calculated_from ? (
+                <span className="text-slate-500">
+                  перераховано з {portion.calculated_from.yield_amount} г
+                </span>
+              ) : null}
             </span>
           </div>
         ))}
       </div>
+      {hasMissingYield ? (
+        <p className="nf-field-error" role="alert">
+          {canSelectVariant
+            ? 'Оберіть вихід з техкарти або вкажіть власний (наприклад, 250/20).'
+            : 'Вкажіть вихід порції (наприклад, 250/20).'}{' '}
+          Вихід попередньої страви не переноситься автоматично.
+        </p>
+      ) : null}
     </div>
   );
 }
 
+function isValidPortionYield(value: string): boolean {
+  const amount = normalizeGramAmount(value);
+  return amount !== null && amount > 0;
+}
+
+/**
+ * Replaces a menu item with a dish card version.
+ *
+ * - Same card and version: no-op, the current portions stay as they are.
+ * - Same card, another version: the dish is unchanged, so its yield is kept and only an exact
+ *   output match picks the variant; otherwise the backend resolves it on save.
+ * - Another card: the previous dish's yield never selects a variant. A variant is picked only
+ *   when it is unambiguous (one variant for the portion's age group, or a single variant);
+ *   otherwise the portion stays unresolved and the operator must enter the output.
+ */
 export function buildDishCardReplacement(
   currentItem: DailyMenuItem,
   dishCard: DishCard,
   version: DishCardVersion
 ): DailyMenuItem {
+  const isSameDishCard =
+    currentItem.kind === 'dish_card' && currentItem.dish_card_id === dishCard.id;
+
+  if (isSameDishCard && currentItem.dish_card_version_id === version.id) {
+    return currentItem;
+  }
+
   return {
     ...currentItem,
     kind: 'dish_card',
@@ -568,31 +699,111 @@ export function buildDishCardReplacement(
     name: dishCard.name,
     allergen_codes: [],
     portions: currentItem.portions.map((portion) =>
-      buildDishCardPortion(portion, version.portion_variants)
+      isSameDishCard
+        ? buildSameDishCardPortion(portion, version.portion_variants)
+        : buildReplacementDishCardPortion(portion, version.portion_variants)
     ),
+    is_school_customized: markReplacedItemAsCustomized(currentItem),
   };
 }
 
-function buildDishCardPortion(portion: MenuPortion, variants: PortionVariant[]): MenuPortion {
-  const variant = findPortionVariant(portion, variants);
+function buildReplacementDishCardPortion(
+  portion: MenuPortion,
+  variants: PortionVariant[]
+): MenuPortion {
+  const variant = resolveReplacementPortionVariant(portion.age_group, variants);
+
+  return {
+    ...(variant
+      ? applyPortionVariant(portion, variant, variant.output_grams)
+      : withUnresolvedPortion(portion, '')),
+    normative_contributions: [],
+  };
+}
+
+function buildSameDishCardPortion(portion: MenuPortion, variants: PortionVariant[]): MenuPortion {
+  const resolution = resolvePortionVariantForOutput(
+    variants,
+    portion.yield_amount,
+    portion.age_group,
+    portion.dish_card_portion_variant_id
+  );
+
+  return resolution && !resolution.isScaled
+    ? applyPortionVariant(portion, resolution.variant, portion.yield_amount)
+    : withUnresolvedPortion(portion, portion.yield_amount);
+}
+
+/**
+ * Applies an explicitly chosen technical-card variant. A composite yield that already sums to
+ * the variant's output (250/20 for 270) is kept as written; otherwise the variant output is used.
+ */
+export function applyPortionVariant(
+  portion: MenuPortion,
+  variant: PortionVariant,
+  yieldAmount: string = portion.yield_amount
+): MenuPortion {
+  const keepsWrittenYield =
+    normalizeGramAmount(yieldAmount) !== null &&
+    normalizeGramAmount(yieldAmount) === normalizeGramAmount(variant.output_grams);
 
   return {
     ...portion,
-    yield_amount: variant?.output_grams ?? portion.yield_amount,
-    dish_card_portion_variant_id: variant?.id ?? null,
+    yield_amount: keepsWrittenYield ? yieldAmount : variant.output_grams,
+    dish_card_portion_variant_id: variant.id,
+    calculated_from: null,
     nutrition: {
-      kcal: variant?.nutrition.kcal ?? null,
-      proteins: variant?.nutrition.proteins ?? null,
-      fats: variant?.nutrition.fats ?? null,
-      carbs: variant?.nutrition.carbs ?? null,
+      kcal: variant.nutrition.kcal,
+      proteins: variant.nutrition.proteins,
+      fats: variant.nutrition.fats,
+      carbs: variant.nutrition.carbs,
     },
   };
 }
 
+/**
+ * The operator typed an output. A dish portion drops its previous variant reference and
+ * nutrition (the server resolves the typed output on save); a product drops its normative
+ * contributions so they are recalculated for the new amount.
+ */
+export function applyPortionYield(
+  item: DailyMenuItem,
+  portion: MenuPortion,
+  yieldAmount: string
+): MenuPortion {
+  if (item.kind === 'product') {
+    return { ...portion, yield_amount: yieldAmount, normative_contributions: [] };
+  }
+  return withUnresolvedPortion(portion, yieldAmount);
+}
+
+function withUnresolvedPortion(portion: MenuPortion, yieldAmount: string): MenuPortion {
+  return {
+    ...portion,
+    yield_amount: yieldAmount,
+    dish_card_portion_variant_id: null,
+    calculated_from: null,
+    nutrition: { kcal: null, proteins: null, fats: null, carbs: null },
+  };
+}
+
+function markReplacedItemAsCustomized(item: DailyMenuItem): boolean {
+  return isSchoolAddedDailyMenuItem(item) ? Boolean(item.is_school_customized) : true;
+}
+
+/**
+ * Replaces a menu item with an industrial product. A product has no technical-card variants,
+ * so the previous dish's output is never carried over: the operator enters the amount.
+ * Reselecting the same product is a no-op.
+ */
 export function buildProductMenuItem(
   currentItem: DailyMenuItem,
   ingredient: Ingredient
 ): DailyMenuItem {
+  if (currentItem.kind === 'product' && currentItem.product_ingredient_id === ingredient.id) {
+    return currentItem;
+  }
+
   return {
     ...currentItem,
     kind: 'product',
@@ -605,15 +816,10 @@ export function buildProductMenuItem(
     name: ingredient.name,
     allergen_codes: [],
     portions: currentItem.portions.map((portion) => ({
-      ...portion,
-      dish_card_portion_variant_id: null,
-      nutrition: {
-        kcal: null,
-        proteins: null,
-        fats: null,
-        carbs: null,
-      },
+      ...withUnresolvedPortion(portion, ''),
+      normative_contributions: [],
     })),
+    is_school_customized: markReplacedItemAsCustomized(currentItem),
   };
 }
 
@@ -667,6 +873,11 @@ export function isSchoolAddedDailyMenuItem(item: DailyMenuItem): boolean {
   return Boolean(item.is_school_added || isUnsavedDailyMenuItem(item));
 }
 
+/** Schools set the output of dishes they added or replaced; template dishes keep theirs. */
+export function canEditDailyMenuItemYield(item: DailyMenuItem): boolean {
+  return isSchoolAddedDailyMenuItem(item) || Boolean(item.is_school_customized);
+}
+
 export function isUnsavedDailyMenuItem(item: DailyMenuItem): boolean {
   return item.id.startsWith(UNSAVED_ITEM_ID_PREFIX);
 }
@@ -680,24 +891,6 @@ export function resequenceDayItemPositions(day: DailyMenu): DailyMenu {
       position: index + 1,
     })),
   };
-}
-
-function findPortionVariant(
-  portion: MenuPortion,
-  variants: PortionVariant[]
-): PortionVariant | undefined {
-  const targetYield = normalizeGramAmount(portion.yield_amount);
-  const byYield = targetYield
-    ? variants.find(
-        (variant) =>
-          normalizeGramAmount(variant.output_grams) === targetYield ||
-          normalizeGramAmount(variant.portion_grams) === targetYield
-      )
-    : undefined;
-
-  return (
-    byYield ?? variants.find((variant) => variant.age_group === portion.age_group) ?? variants[0]
-  );
 }
 
 function getTechnicalCardLabel(item: DailyMenuItem): string {
